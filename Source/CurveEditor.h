@@ -2,8 +2,8 @@
 #include <juce_gui_basics/juce_gui_basics.h>
 #include "PluginProcessor.h"
 
-// Drawable curve: x = position in the loop cycle, y = where the playhead reads from.
-// The faint diagonal is normal playback.
+// Drawable curve: x = position in the loop cycle, y = how far BEHIND live the sound is.
+// The bottom edge is normal (nothing happens). Higher = delayed further back in time.
 class CurveEditor : public juce::Component, private juce::Timer
 {
 public:
@@ -38,17 +38,13 @@ public:
         g.drawVerticalLine((int) (area.getCentreX()), area.getY(), area.getBottom());
         g.drawHorizontalLine((int) (area.getCentreY()), area.getX(), area.getRight());
 
-        // normal-playback reference diagonal
-        {
-            juce::Path d;
-            d.startNewSubPath(area.getX(), area.getBottom());
-            d.lineTo(area.getRight(), area.getY());
-            const float dashes[] = { 5.0f, 5.0f };
-            juce::Path dashed;
-            juce::PathStrokeType(1.0f).createDashedStroke(dashed, d, dashes, 2);
-            g.setColour(juce::Colours::white.withAlpha(0.28f));
-            g.fillPath(dashed);
-        }
+        // baseline = normal playback
+        g.setColour(juce::Colours::white.withAlpha(0.45f));
+        g.drawHorizontalLine((int) area.getBottom() - 1, area.getX(), area.getRight());
+        g.setFont(juce::FontOptions(11.0f));
+        g.setColour(juce::Colours::white.withAlpha(0.4f));
+        g.drawText("normal", (int) area.getX() + 6, (int) area.getBottom() - 18, 60, 14, juce::Justification::centredLeft);
+        g.drawText("further back in time", (int) area.getX() + 6, (int) area.getY() + 4, 140, 14, juce::Justification::centredLeft);
 
         // curve
         juce::Path line;
@@ -129,6 +125,8 @@ private:
                 proc.curve.v[(size_t) i].store(vFrom + (v - vFrom) * t, std::memory_order_relaxed);
                 if (i == idx) break;
             }
+            // light smoothing so a shaky hand does not turn into clicks (jumps are left alone)
+            proc.curve.smoothRange(std::min(from, idx) - 3, std::max(from, idx) + 3, 2);
             lastIdx = idx;
             lastVal = v;
         }

@@ -1,11 +1,14 @@
 #pragma once
 // Warpath DSP engine. Plain C++17, no JUCE dependency, so it can be unit tested on its own.
 //
-// Idea: input is continuously recorded into a circular buffer. A "curve" describes where a virtual
-// playhead sits inside the current loop cycle (0 = start of cycle, 1 = end). The diagonal y = x is
-// normal playback. Anything else bends time: flat = freeze/stutter, falling = reverse,
-// shallow slope = slow-down, steep slope = speed-up.
-
+// Idea: input is continuously recorded into a circular buffer. A "curve" says how far back in time
+// the output reads, as a fraction of the loop cycle (bottom = 0 = live, top = one whole cycle back).
+//   flat line      -> constant delay: the audio plays normally (the bottom line is "no effect")
+//   step upwards   -> jump back in time: that bit repeats (stutter, scatter)
+//   rising slope   -> the read point falls behind: slow-down (slope 1 would freeze it)
+//   falling slope  -> the read point catches up: speed-up
+//   slope of 2     -> plays backwards
+//
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -17,9 +20,10 @@
 namespace warp
 {
 constexpr int kCurveSize = 256;
+constexpr float kJumpStep = 0.015f; // table step treated as a jump (speed = 255 * step)
 
 //==============================================================================
-// Curve: 256 points, x in [0,1] maps to index/255, values in [0,1].
+// Curve: 256 points, x in [0,1] maps to index/255, values in [0,1] = delay as a fraction of the cycle.
 // Stored as atomics so the UI thread can draw while the audio thread reads.
 struct Curve
 {
@@ -30,7 +34,7 @@ struct Curve
     void reset()
     {
         for (int i = 0; i < kCurveSize; ++i)
-            v[(size_t) i].store((float) i / (float) (kCurveSize - 1), std::memory_order_relaxed);
+            v[(size_t) i].store(0.0f, std::memory_order_relaxed);
     }
 
     float at(int i) const { return v[(size_t) std::clamp(i, 0, kCurveSize - 1)].load(std::memory_order_relaxed); }
@@ -42,9 +46,16 @@ struct Curve
         const int i0 = (int) p;
         const float f = (float) (p - i0);
         const float a = at(i0), b = at(i0 + 1);
-        // A big step between neighbouring points is a deliberate jump (stutter edge, wrapped ramp).
-        // Hold the value instead of interpolating, so the jump is one clean event, not a fast scrub.
-        if (std::abs(b - a) > 0.06f) return a;
+        // A step bigger than ~4x playback speed per table cell is a deliberate jump (stutter edge,
+        // wrapped ramp). Do not interpolate across it, so the jump is one clean event and not a
+        // fast zipping scrub.
+        if (std::abs(b - a) > kJumpStep)
+        {
+            // keep moving at the previous slope until the jump, so the read point does not stall
+            float slope = i0 > 0 ? a - at(i0 - 1) : 0.0f;
+            if (std::abs(slope) > kJumpStep) slope = 0.0f;
+            return a + slope * f;
+        }
         return a + (b - a) * f;
     }
 
@@ -59,6 +70,23 @@ struct Curve
     {
         for (int i = 0; i < kCurveSize; ++i)
             v[(size_t) i].store(std::clamp(s[(size_t) i], 0.0f, 1.0f), std::memory_order_relaxed);
+    }
+
+    // Light smoothing of hand-drawn lines. Leaves jumps alone so stutter edges stay sharp.
+    void smoothRange(int lo, int hi, int passes = 2)
+    {
+        lo = std::clamp(lo, 1, kCurveSize - 2);
+        hi = std::clamp(hi, 1, kCurveSize - 2);
+        for (int p = 0; p < passes; ++p)
+        {
+            auto s = snapshot();
+            for (int i = lo; i <= hi; ++i)
+            {
+                const float a = s[(size_t) i - 1], b = s[(size_t) i], c = s[(size_t) i + 1];
+                if (std::abs(b - a) < kJumpStep && std::abs(c - b) < kJumpStep)
+                    v[(size_t) i].store(0.25f * a + 0.5f * b + 0.25f * c, std::memory_order_relaxed);
+            }
+        }
     }
 
     // y -> 1 - y
@@ -77,7 +105,7 @@ struct Curve
         set(s);
     }
 
-    // Play the pattern n times per cycle. The diagonal stays the diagonal.
+    // Play the pattern n times per cycle (each repeat is n times shorter, so its delays shrink too).
     void repeat(int n)
     {
         if (n < 2) return;
@@ -91,8 +119,8 @@ struct Curve
             const double p = f * (kCurveSize - 1);
             const int i0 = std::min((int) p, kCurveSize - 2);
             const float fr = (float) (p - i0);
-            const float y = s[(size_t) i0] + (s[(size_t) i0 + 1] - s[(size_t) i0]) * fr;
-            out[(size_t) i] = ((float) k + y) / (float) n;
+            const float d = s[(size_t) i0] + (s[(size_t) i0 + 1] - s[(size_t) i0]) * fr;
+            out[(size_t) i] = d / (float) n;
         }
         set(out);
     }
@@ -123,7 +151,7 @@ struct Curve
     // ---- Generator ---------------------------------------------------------------------------
     // Builds a curve from a shape, a number of repeats per cycle and an amount (0 = no effect).
     // Shapes are described by the delay d(x) behind real time inside each segment, which keeps them
-    // causal. y = x - d, wrapped into [0,1) (the engine treats y and y+1 the same).
+    // causal. The delay is stored directly. Anything over one whole cycle wraps round.
     static const char* shapeName(int i)
     {
         static const char* names[] = { "Stutter (keeps pitch)", "Scatter (keeps pitch)", "Reverse chunks",
@@ -170,18 +198,13 @@ struct Curve
                     case 1: d = back[(size_t) k] * S; break;
                     case 2: d = 2.0 * A * u; break;                      // A = 0.5 freezes, A = 1 is a full reverse
                     case 3: d = 0.85 * A * u; break;                     // slows to as little as 15% speed
-                    case 4: d = A * (S - u); break;                      // starts late, speeds up to catch the beat
+                    case 4: { const double r = 1.0 - u / S; d = A * S * r * r; break; } // starts late, eases up to the beat
                     default: d = 0.12 * A * S * (1.0 - std::cos(2.0 * pi * u / S)); break; // smooth vibrato
                 }
             }
 
-            double y = x;
-            if (d > 1e-9)
-            {
-                y = x - d;
-                y -= std::floor(y);
-            }
-            out[(size_t) i] = (float) std::clamp(y, 0.0, 1.0);
+            if (d > 1.0) d -= std::floor(d);
+            out[(size_t) i] = (float) std::clamp(d, 0.0, 1.0);
         }
         set(out);
     }
@@ -205,21 +228,21 @@ struct Curve
         for (int i = 0; i < kCurveSize; ++i)
         {
             const double x = (double) i / (kCurveSize - 1);
-            double y = x;
+            double d = 0.0; // delay behind real time, as a fraction of the cycle
             switch (preset)
             {
-                case 0: y = x; break;
-                case 1: y = 1.0 - x; break;
-                case 2: y = 0.5 * x; break;
-                case 3: y = x - 0.5 * x * x; break;
-                case 4: y = 0.25 * (i == kCurveSize - 1 ? 1.0 : frac(4.0 * x)); break;
-                case 5: y = 0.125 * (i == kCurveSize - 1 ? 1.0 : frac(8.0 * x)); break;
-                case 6: y = (1.0 / 3.0) * (i == kCurveSize - 1 ? 1.0 : frac(3.0 * x)); break;
-                case 7: y = x - 0.1 * (1.0 - std::cos(8.0 * pi * x)); break;
-                case 8: y = x < 0.5 ? x : 1.0 - x; break;
+                case 0: d = 0.0; break;
+                case 1: d = frac(2.0 * x) + (i == kCurveSize - 1 ? 1.0 : 0.0); break; // reverse in half-cycle chunks
+                case 2: d = 0.5 * x; break;
+                case 3: d = 0.5 * x * x; break;
+                case 4: d = 0.25 * std::floor(4.0 * x + 1e-9); break;
+                case 5: d = 0.125 * std::floor(8.0 * x + 1e-9); break;
+                case 6: d = (1.0 / 3.0) * std::floor(3.0 * x + 1e-9); break;
+                case 7: d = 0.1 * (1.0 - std::cos(8.0 * pi * x)); break;
+                case 8: d = x < 0.5 ? 0.0 : 2.0 * x - 1.0; break;
                 default: break;
             }
-            out[(size_t) i] = (float) std::clamp(y, 0.0, 1.0);
+            out[(size_t) i] = (float) std::clamp(d, 0.0, 1.0);
         }
         set(out);
     }
@@ -254,9 +277,11 @@ public:
         std::fill(bufL.begin(), bufL.end(), 0.0f);
         std::fill(bufR.begin(), bufR.end(), 0.0f);
         t = 0;
-        dCur = dOld = 0.0;
-        fading = false;
-        fade = 0.0f;
+        initialised = false;
+        for (auto& h : heads) { h.active = false; h.w = 0.0f; h.delay = 0.0; h.vel = 0.0; }
+        cur = 0;
+        pos = vel = 0.0;
+        prevTarget = 0.0;
     }
 
     // Longest cycle the buffer can hold, in samples.
@@ -270,8 +295,14 @@ public:
         const double Ls = std::min(std::max(p.cycleSamples, 64.0), maxCycleSamples());
         const int fadeLen = std::max(32, (int) (p.smoothMs * 0.001 * sr));
         const float fadeInc = 1.0f / (float) fadeLen;
-        const double jumpThreshold = 24.0; // samples of delay change per sample treated as a discontinuity
         constexpr double pi = 3.14159265358979323846;
+
+        // Tracking filter for the read position. It follows ramps with no lag but turns sudden
+        // changes of speed (hand-drawn wobble, live edits) into smooth glides instead of clicks.
+        const double tauSamples = std::clamp(p.smoothMs * 0.3, 0.5, 6.0) * 0.001 * sr;
+        const double alpha = 1.0 - std::exp(-2.0 / tauSamples);
+        const double beta = alpha * alpha / (2.0 - alpha);
+        const double jumpThreshold = 12.0; // samples of target change in one sample treated as a jump
 
         for (int i = 0; i < n; ++i)
         {
@@ -283,33 +314,64 @@ public:
             double ph = phase + phaseInc * i;
             ph -= std::floor(ph);
 
-            // Playhead position in the cycle is y, real time is ph. Delay = how far behind real time.
-            const double y = (double) curve.get(ph);
-            double raw = Ls * (ph - y);
-            // Tiny offsets are float rounding in the curve table, so snap them to exact passthrough.
-            // A playhead clearly "in the future" reads the previous cycle instead.
-            if (raw < -0.05) raw += Ls;
-            else if (raw < 0.05) raw = 0.0;
-            double d = std::clamp(raw * (double) p.depth, 0.0, Ls);
+            // The curve is the delay behind real time, as a fraction of the cycle.
+            const double target = std::clamp(Ls * (double) curve.get(ph) * (double) p.depth, 0.0, Ls);
 
-            if (std::abs(d - dCur) > jumpThreshold)
+            if (! initialised)
             {
-                dOld = dCur;
-                fade = 0.0f;
-                fading = true;
+                initialised = true;
+                heads[0] = { target, 0.0, 1.0f, true };
+                cur = 0;
+                pos = target;
+                vel = 0.0;
             }
-            dCur = d;
+            else if (std::abs(target - prevTarget) > jumpThreshold)
+            {
+                // Discontinuity: start a new read head at the new position and fade the others out.
+                heads[cur].vel = vel; // the head that fades out keeps moving at its own speed
+                int slot = -1;
+                for (int k = 0; k < kHeads; ++k) if (! heads[k].active) { slot = k; break; }
+                if (slot < 0)
+                {
+                    float best = 2.0f;
+                    for (int k = 0; k < kHeads; ++k) if (k != cur && heads[k].w < best) { best = heads[k].w; slot = k; }
+                }
+                heads[slot] = { target, 0.0, 0.0f, true };
+                cur = slot;
+                pos = target; // keep the slope estimate, the curve usually continues the same way
+            }
+            else
+            {
+                const double pred = pos + vel;
+                const double err = target - pred;
+                pos = pred + alpha * err;
+                vel += beta * err;
+            }
+            prevTarget = target;
+            heads[cur].delay = std::clamp(pos, 0.0, Ls);
 
-            float wl = read(bufL, dCur);
-            float wr = read(bufR, dCur);
-            if (fading)
+            // fade weights and mix the heads
+            float sumW = 0.0f, accL = 0.0f, accR = 0.0f;
+            for (int k = 0; k < kHeads; ++k)
             {
-                const float g = 0.5f - 0.5f * (float) std::cos(pi * (double) fade);
-                wl = read(bufL, dOld) * (1.0f - g) + wl * g;
-                wr = read(bufR, dOld) * (1.0f - g) + wr * g;
-                fade += fadeInc;
-                if (fade >= 1.0f) fading = false;
+                auto& h = heads[k];
+                if (! h.active) continue;
+                if (k == cur) h.w = std::min(1.0f, h.w + fadeInc);
+                else
+                {
+                    h.w -= fadeInc;
+                    if (h.w <= 0.0f) { h.active = false; continue; }
+                    h.delay = std::clamp(h.delay + h.vel, 0.0, Ls);
+                }
+                const float g = 0.5f - 0.5f * (float) std::cos(pi * (double) h.w);
+                if (g <= 0.0f && k != cur) continue;
+                sumW += g;
+                accL += g * read(bufL, h.delay);
+                accR += g * read(bufR, h.delay);
             }
+            float wl, wr;
+            if (sumW > 1e-6f) { wl = accL / sumW; wr = accR / sumW; }
+            else { wl = read(bufL, heads[cur].delay); wr = read(bufR, heads[cur].delay); }
 
             l[i] = inL * (1.0f - p.mix) + wl * p.mix;
             r[i] = inR * (1.0f - p.mix) + wr * p.mix;
@@ -318,11 +380,14 @@ public:
     }
 
 private:
+    static constexpr int kHeads = 4;
+    struct Head { double delay; double vel; float w; bool active; };
+
     float read(const std::vector<float>& b, double delay) const
     {
-        const double pos = (double) t - delay;
-        const int64_t i0 = (int64_t) std::floor(pos);
-        const float f = (float) (pos - (double) i0);
+        const double rp = (double) t - delay;
+        const int64_t i0 = (int64_t) std::floor(rp);
+        const float f = (float) (rp - (double) i0);
         auto at = [&](int64_t i) { return b[(size_t) (std::min(i, t) & mask)]; };
         const float xm1 = at(i0 - 1), x0 = at(i0), x1 = at(i0 + 1), x2 = at(i0 + 2);
         const float c1 = 0.5f * (x1 - xm1);
@@ -334,8 +399,9 @@ private:
     double sr = 44100.0;
     int64_t size = 0, mask = 0, t = 0;
     std::vector<float> bufL, bufR;
-    double dCur = 0.0, dOld = 0.0;
-    bool fading = false;
-    float fade = 0.0f;
+    Head heads[kHeads] {};
+    int cur = 0;
+    bool initialised = false;
+    double pos = 0.0, vel = 0.0, prevTarget = 0.0;
 };
 } // namespace warp

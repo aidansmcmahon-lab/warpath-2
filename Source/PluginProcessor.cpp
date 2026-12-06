@@ -131,7 +131,7 @@ void WarpathProcessor::getStateInformation(juce::MemoryBlock& dest)
     juce::StringArray pts;
     for (int i = 0; i < warp::kCurveSize; ++i)
         pts.add(juce::String(curve.at(i), 4));
-    xml->setAttribute("curve", pts.joinIntoString(","));
+    xml->setAttribute("curve2", pts.joinIntoString(",")); // curve2 = delay-based curve
     copyXmlToBinary(*xml, dest);
 }
 
@@ -140,10 +140,10 @@ void WarpathProcessor::setStateInformation(const void* data, int size)
     std::unique_ptr<juce::XmlElement> xml(getXmlFromBinary(data, size));
     if (xml == nullptr || ! xml->hasTagName(apvts.state.getType())) return;
 
-    if (xml->hasAttribute("curve"))
+    if (xml->hasAttribute("curve2"))
     {
         juce::StringArray pts;
-        pts.addTokens(xml->getStringAttribute("curve"), ",", "");
+        pts.addTokens(xml->getStringAttribute("curve2"), ",", "");
         if (pts.size() == warp::kCurveSize)
         {
             std::array<float, warp::kCurveSize> s {};

@@ -51,7 +51,7 @@ int main()
         warp::Curve c;
         warp::EngineParams p;
         auto out = run(in, c, p, cycle);
-        CHECK(maxDiff(in, out, 0, in.size()) < 1e-6, "Normal (diagonal) curve is transparent");
+        CHECK(maxDiff(in, out, 0, in.size()) < 1e-6, "Normal (flat) curve is transparent");
     }
     {
         warp::Curve c;
@@ -125,12 +125,12 @@ int main()
     }
     {
         warp::Curve c;
-        c.repeat(2); // diagonal stays diagonal
-        CHECK(std::abs(c.get(0.3) - 0.3) < 0.005 && std::abs(c.get(0.5) - 0.5) < 0.005 && std::abs(c.get(1.0) - 1.0) < 0.005,
-              "repeat(2) keeps the diagonal on the diagonal");
-        c.applyPreset(1);
-        c.repeat(2); // reverse twice per cycle: y(0.25) = (0 + y_rev(0.5))/2 = 0.25
-        CHECK(std::abs(c.get(0.25) - 0.25) < 0.01 && std::abs(c.get(0.0) - 0.5) < 0.01, "repeat(2) on reverse gives two half-length reverses");
+        c.repeat(2); // a flat (no effect) curve stays flat
+        CHECK(std::abs(c.get(0.3)) < 1e-6 && std::abs(c.get(0.8)) < 1e-6, "repeat(2) keeps a flat curve flat");
+        c.applyPreset(2); // half-time: delay = x/2
+        c.repeat(2);      // two half-time ramps per cycle, each half as deep
+        CHECK(std::abs(c.get(0.25) - 0.125) < 0.01 && std::abs(c.get(0.0)) < 0.01 && std::abs(c.get(0.75) - 0.125) < 0.01,
+              "repeat(2) on half-time gives two half-size ramps");
     }
 
     {
@@ -195,7 +195,88 @@ int main()
         // table index 63->64 is the first jump (value falls from ~0.25 back to 0)
         const double x = (63.5) / (warp::kCurveSize - 1);
         const float y = c.get(x);
-        CHECK(std::abs(y - c.at(63)) < 1e-6f, "Curve holds its value across a jump");
+        const float expect = c.at(63) + 0.5f * (c.at(63) - c.at(62)); // keeps moving at its previous speed
+        CHECK(std::abs(y - expect) < 1e-6f, "Curve does not interpolate across a jump and keeps its speed");
+    }
+
+    {
+        // Click check: second difference of the output must stay near the input's own for clean shapes
+        auto worst = [&](warp::Curve& c) {
+            warp::EngineParams p;
+            p.smoothMs = 8.0f;
+            auto out = run(sine(N, 44100.0, 220.0), c, p, cycle);
+            double m = 0;
+            for (size_t i = 44100 + 2; i < out.size(); ++i)
+                m = std::max(m, (double) std::abs(out[i] - 2.0 * out[i - 1] + out[i - 2]));
+            return m;
+        };
+        bool ok = true;
+        for (int pr : { 2, 3, 4, 5, 6 }) { warp::Curve c; c.applyPreset(pr); if (worst(c) > 0.01) ok = false; }
+        for (int sh = 0; sh < warp::Curve::numShapes(); ++sh)
+            for (int rep : { 2, 4, 8 }) { warp::Curve c; c.generate(sh, rep, 0.7f, 2); if (worst(c) > 0.01) { ok = false; std::printf("  click in shape %d x%d: %.4f\n", sh, rep, worst(c)); } }
+        CHECK(ok, "Presets and generator shapes do not click");
+
+        // a jittery hand-drawn line must come out clean after the drawing smoother
+        warp::Curve c;
+        unsigned seed = 12345;
+        for (int i = 0; i < warp::kCurveSize; ++i)
+        {
+            seed = seed * 1664525u + 1013904223u;
+            const float noise = ((float) (seed >> 8) / 16777216.0f - 0.5f) * 0.01f;
+            c.v[(size_t) i].store(std::clamp(0.8f * (float) i / 255.0f + noise, 0.0f, 1.0f));
+        }
+        for (int k = 0; k < 3; ++k) c.smoothRange(1, 254, 2);
+        CHECK(worst(c) < 0.01, "A jittery hand-drawn line is clean after smoothing");
+
+        // live edit while playing: pushing part of the curve must not produce a hard click
+        warp::Curve live;
+        live.applyPreset(2);
+        warp::WarpEngine e;
+        e.prepare(44100.0, 10.0);
+        warp::EngineParams p;
+        p.cycleSamples = cycle;
+        auto x = sine(N, 44100.0, 220.0);
+        double mm = 0;
+        double phase = 0;
+        for (int pos = 0; pos < N; pos += 128)
+        {
+            if (pos % 22050 < 128) for (int i = 100; i < 130; ++i) live.v[(size_t) i].store(std::min(1.0f, live.at(i) + 0.05f));
+            const int blk = std::min(128, N - pos);
+            std::vector<float> r(x.begin() + pos, x.begin() + pos + blk);
+            e.process(x.data() + pos, r.data(), blk, phase, 1.0 / cycle, live, p);
+            phase += blk / cycle; phase -= std::floor(phase);
+        }
+        for (size_t i = 44100 + 2; i < x.size(); ++i) mm = std::max(mm, (double) std::abs(x[i] - 2.0 * x[i - 1] + x[i - 2]));
+        CHECK(mm < 0.02, "Editing the curve while playing does not produce hard clicks");
+    }
+
+    {
+        // Drawing ordinary shapes must never make the output go quiet. Only a slope of exactly 1 freezes the read point.
+        auto rms = [](const std::vector<float>& v, size_t from) {
+            double a = 0; for (size_t i = from; i < v.size(); ++i) a += (double) v[i] * v[i];
+            return std::sqrt(a / (double) (v.size() - from));
+        };
+        const double inRms = rms(in, 44100);
+        auto level = [&](warp::Curve& c) {
+            warp::EngineParams p; p.smoothMs = 8.0f;
+            return rms(run(in, c, p, cycle), 44100) / inRms;
+        };
+        bool ok = true;
+        auto shape = [&](auto fn, const char* name) {
+            warp::Curve c;
+            std::array<float, warp::kCurveSize> t {};
+            for (int i = 0; i < warp::kCurveSize; ++i) t[(size_t) i] = (float) fn((double) i / (warp::kCurveSize - 1));
+            c.set(t);
+            const double l = level(c);
+            if (l < 0.5) { ok = false; std::printf("  too quiet: %s (%.2f of input level)\n", name, l); }
+        };
+        shape([](double x) { return (x > 0.3 && x < 0.6) ? 0.3 : 0.0; }, "raised plateau");
+        shape([](double x) { return 0.2 * std::sin(3.14159265 * x); }, "smooth bump");
+        shape([](double x) { return 0.5 * x; }, "gentle rising slope");
+        shape([](double x) { return 0.3 + 0.2 * std::sin(6.2831853 * 2.0 * x); }, "wave on a raised base");
+        shape([](double x) { return 0.25 * std::floor(4.0 * x); }, "staircase up");
+        shape([](double) { return 0.4; }, "flat line drawn high");
+        CHECK(ok, "Ordinary drawn shapes do not go silent");
     }
 
     std::printf(failures ? "\n%d test(s) FAILED\n" : "\nAll tests passed\n", failures);

@@ -4,15 +4,15 @@ WarpathV2 is a time-warping effect plugin (VST3, plus AU on macOS) in the same f
 
 ## How it works
 
-The plugin records audio into a buffer. A loop cycle, locked to the host tempo, defines a window of time. You draw a curve over that cycle. The curve says where a virtual playhead reads from inside the window:
+The plugin records audio into a buffer. A loop cycle, locked to the host tempo, defines a window of time. You draw a curve over that cycle. The height of the curve says how far behind the live sound you are hearing:
 
-- the dashed diagonal is normal playback
-- a flat line freezes the playhead on one spot (a held buzz or silence). For a stutter, draw short ramps that jump back, like a saw blade, or use the generator
-- a falling line plays backwards
-- a shallow slope slows down (and lowers pitch), a steep slope speeds up
-- a curve that flattens towards the end is a tape stop
+- the bottom edge is normal playback, so a flat line along the bottom does nothing
+- a step up repeats a slice of sound (the higher the step, the further back it jumps)
+- a line that rises at a 45 degree slope freezes the sound on one spot. Steeper than that plays backwards, shallower slows down and lowers the pitch
+- a line that falls back towards the bottom catches up, which is faster and higher in pitch
+- Depth scales how far back the curve can go
 
-Vertical jumps in the curve are crossfaded (the Smooth knob sets how long) so they click less.
+Vertical jumps in the curve are crossfaded (the Smooth knob sets how long) so they click less. Hand-drawn lines in Free draw mode are lightly smoothed as you draw, and changes while playing glide instead of stepping.
 
 ## Controls
 
@@ -22,14 +22,14 @@ Vertical jumps in the curve are crossfaded (the Smooth knob sets how long) so th
 | Depth | Blend between untouched timing (0%) and the full curve (100%). |
 | Smooth | Crossfade time used when the playhead jumps. Longer is softer, shorter is punchier. |
 | Mix | Dry/wet. |
-| Grid | Free draw, or step columns (4, 8, 16, 32). In step mode values snap to the grid, so the staircase diagonal is a chopped-up normal playback. |
+| Grid | Free draw, or step columns (4, 8, 16, 32). In step mode values snap to the grid, so a staircase going up is a series of repeats. |
 | Flip V / Flip H | Invert the curve, or mirror it in time. |
 | x2 / x3 | Play the pattern two or three times per cycle. |
 | Random | Random 8-step pattern. With the Scatter shape selected it re-rolls the scatter instead. |
 | Shape / Repeats / Amount | Builds a curve for you, live. Stutter and Scatter keep the original pitch. Reverse chunks, Slow down, Catch up and Wobble bend pitch like tape. Repeats is how many times per loop the shape happens, Amount is how strong it is (0 = no effect). |
 | Presets | Normal, Reverse, Half-time, Tape stop, Stutter 1/4, 1/8, 1/3, Scratch, Backspin, Random steps. |
 
-Double-click the curve to reset it to normal playback. The curve is saved with your Live set.
+Double-click the curve to reset it to normal (flat at the bottom). The curve is saved with your Live set.
 
 When the transport is stopped the effect free-runs at the host tempo, so you can still hear it while auditioning.
 

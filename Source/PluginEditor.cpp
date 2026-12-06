@@ -158,7 +158,7 @@ void WarpathEditor::paint(juce::Graphics& g)
     g.drawText("WARPATH V2", 16, 10, 220, 30, juce::Justification::centredLeft);
     g.setColour(juce::Colours::white.withAlpha(0.45f));
     g.setFont(juce::FontOptions(12.0f));
-    g.drawText("draw the curve, or build one with the shape controls.  double-click the curve to reset.",
+    g.drawText("flat at the bottom = normal.  raise the line to repeat / go back in time.  double-click to reset.",
                16, 36, 460, 16, juce::Justification::centredLeft);
     g.setColour(juce::Colours::white.withAlpha(0.3f));
     g.drawText(juce::String("build ") + __DATE__ + " " + __TIME__, getWidth() - 236, 14, 220, 16, juce::Justification::centredRight);
