@@ -1,36 +1,70 @@
-# This is a basic workflow to help you get started with Actions
+name: Build WarpathV2
 
-name: CI
-
-# Controls when the workflow will run
 on:
-  # Triggers the workflow on push or pull request events but only for the "main" branch
   push:
-    branches: [ "main" ]
-  pull_request:
-    branches: [ "main" ]
-
-  # Allows you to run this workflow manually from the Actions tab
   workflow_dispatch:
 
-# A workflow run is made up of one or more jobs that can run sequentially or in parallel
 jobs:
-  # This workflow contains a single job called "build"
-  build:
-    # The type of runner that the job will run on
-    runs-on: ubuntu-latest
-
-    # Steps represent a sequence of tasks that will be executed as part of the job
+  linux-check:
+    name: Linux compile check and engine tests
+    runs-on: ubuntu-24.04
     steps:
-      # Checks-out your repository under $GITHUB_WORKSPACE, so your job can access it
       - uses: actions/checkout@v4
-
-      # Runs a single command using the runners shell
-      - name: Run a one-line script
-        run: echo Hello, world!
-
-      # Runs a set of commands using the runners shell
-      - name: Run a multi-line script
+      - name: Install dependencies
         run: |
-          echo Add other actions to build,
-          echo test, and deploy your project.
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libfontconfig1-dev libfreetype-dev libx11-dev \
+            libxrandr-dev libxinerama-dev libxcursor-dev libxext-dev libgl1-mesa-dev
+      - name: Engine tests
+        run: |
+          g++ -std=c++17 -O2 -Wall -Wextra -I Source tests/engine_test.cpp -o engine_test
+          ./engine_test
+      - name: Build VST3
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --parallel
+
+  macos:
+    name: macOS (Apple Silicon and Intel)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0
+      - name: Build
+        run: cmake --build build --config Release --parallel
+      - name: Ad-hoc sign and zip
+        run: |
+          mkdir -p dist
+          VST3=$(find build -name "WarpathV2.vst3" -maxdepth 5 | head -1)
+          AU=$(find build -name "WarpathV2.component" -maxdepth 5 | head -1)
+          codesign --force --deep -s - "$VST3"
+          ditto -c -k --keepParent "$VST3" dist/WarpathV2-macOS-VST3.zip
+          if [ -n "$AU" ]; then
+            codesign --force --deep -s - "$AU"
+            ditto -c -k --keepParent "$AU" dist/WarpathV2-macOS-AU.zip
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WarpathV2-macOS
+          path: dist/*.zip
+
+  windows:
+    name: Windows
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -S . -B build
+      - name: Build
+        run: cmake --build build --config Release --parallel
+      - name: Zip
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          $v = Get-ChildItem -Path build -Recurse -Directory -Filter "WarpathV2.vst3" | Select-Object -First 1
+          Compress-Archive -Path $v.FullName -DestinationPath dist/WarpathV2-Windows-VST3.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WarpathV2-macOS
+          path: dist/*.zip
