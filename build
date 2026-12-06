@@ -1,0 +1,70 @@
+name: Build WarpathV2
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  linux-check:
+    name: Linux compile check and engine tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libfontconfig1-dev libfreetype-dev libx11-dev \
+            libxrandr-dev libxinerama-dev libxcursor-dev libxext-dev libgl1-mesa-dev
+      - name: Engine tests
+        run: |
+          g++ -std=c++17 -O2 -Wall -Wextra -I Source tests/engine_test.cpp -o engine_test
+          ./engine_test
+      - name: Build VST3
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --parallel
+
+  macos:
+    name: macOS (Apple Silicon and Intel)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0
+      - name: Build
+        run: cmake --build build --config Release --parallel
+      - name: Ad-hoc sign and zip
+        run: |
+          mkdir -p dist
+          VST3=$(find build -name "WarpathV2.vst3" -maxdepth 5 | head -1)
+          AU=$(find build -name "WarpathV2.component" -maxdepth 5 | head -1)
+          codesign --force --deep -s - "$VST3"
+          ditto -c -k --keepParent "$VST3" dist/WarpathV2-macOS-VST3.zip
+          if [ -n "$AU" ]; then
+            codesign --force --deep -s - "$AU"
+            ditto -c -k --keepParent "$AU" dist/WarpathV2-macOS-AU.zip
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WarpathV2-macOS
+          path: dist/*.zip
+
+  windows:
+    name: Windows
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -S . -B build
+      - name: Build
+        run: cmake --build build --config Release --parallel
+      - name: Zip
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          $v = Get-ChildItem -Path build -Recurse -Directory -Filter "WarpathV2.vst3" | Select-Object -First 1
+          Compress-Archive -Path $v.FullName -DestinationPath dist/WarpathV2-Windows-VST3.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WarpathV2-Windows
+          path: dist/*.zip
